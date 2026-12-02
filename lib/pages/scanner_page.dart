@@ -1,4 +1,5 @@
 // lib/pages/scanner_page.dart
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +8,11 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../grpc/grpc_client.dart';
 import '../grpc/exchange_qr.dart';
+import '../transport/ble_exchange.dart';
+import '../transport/exchange_progress.dart';
+import '../transport/ble_connection.dart';
+import '../widgets/exchange_progress_view.dart';
+import '../widgets/ble_estimate_dialog.dart';
 import '../key_management.dart';
 import '../log/firebase_service.dart';
 
@@ -30,7 +36,9 @@ class ScannerPage extends StatefulWidget {
 }
 
 class _ScannerPageState extends State<ScannerPage> {
-  final _client = GrpcClient();
+  final _progress = ExchangeProgress();
+  late final _client = GrpcClient(progress: _progress);
+  BleExchangeRpc? _bleRpc;
 
   bool isConnecting = false;
   bool _isProcessingScan = false;
@@ -67,6 +75,8 @@ class _ScannerPageState extends State<ScannerPage> {
 
   @override
   void dispose() {
+    _progress.dispose();
+    _bleRpc?.close(graceful: false);
     _client.disconnect();
     _scannerController.dispose();
     ipController.dispose();
@@ -75,12 +85,19 @@ class _ScannerPageState extends State<ScannerPage> {
     super.dispose();
   }
 
-  Future<void> _confirmAndConnect(String ip, int port, int nonce) async {
+  Future<void> _confirmAndConnect(
+    String ip,
+    int port,
+    int nonce, {
+    ExchangeQr? bluetoothQr,
+  }) async {
     if (isConnecting) return;
     isConnecting = true;
     await safeStopCamera();
 
     if (!mounted) return;
+    final destination =
+        bluetoothQr == null ? '$ip:$port' : 'QRを表示した端末（Bluetooth）';
     final ok = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
@@ -91,8 +108,8 @@ class _ScannerPageState extends State<ScannerPage> {
             ),
             content: Text(
               widget.purpose == ExchangeQrPurpose.friend
-                  ? '$ip:$port と友達登録しますか？\n共有期間：${widget.period.inDays}日'
-                  : 'サーバ $ip:$port に接続しますか？',
+                  ? '$destination と友達登録しますか？\n共有期間：${widget.period.inDays}日'
+                  : '$destination に接続しますか？',
             ),
             actions: [
               TextButton(
@@ -116,16 +133,68 @@ class _ScannerPageState extends State<ScannerPage> {
     }
 
     if (!mounted) return;
+    _progress.reset();
     showDialog(
       context: context,
       barrierDismissible: false,
       barrierColor: Colors.black.withValues(alpha: 0.2),
-      builder: (_) => const Center(child: CircularProgressIndicator()),
+      builder:
+          (_) => AlertDialog(
+            title: const Text('交換の進捗'),
+            content: SizedBox(
+              width: 320,
+              child: ExchangeProgressView(progress: _progress),
+            ),
+          ),
     );
 
     var phase = 'grpc_connect';
     try {
-      await _client.connect(ip, port, nonce);
+      if (bluetoothQr == null) {
+        await _client.connect(ip, port, nonce);
+      } else {
+        phase = 'ble_connect';
+        final rpc = _bleRpc = BleExchangeRpc(progress: _progress);
+        await rpc.connect(bluetoothQr);
+        if (!mounted) {
+          await rpc.close(graceful: false);
+          return;
+        }
+        final kms = KeyManagementService();
+        final localCount =
+            widget.purpose == ExchangeQrPurpose.friend
+                ? (widget.period.inMilliseconds / kms.slot.inMilliseconds)
+                    .ceil()
+                : (await kms.getAllGeneratedPublicKeys()).length +
+                    (await kms.getAllCollectedPublicKeys()).length;
+        final estimate = await rpc.estimate(
+          localCount: localCount,
+          friendRegistration: widget.purpose == ExchangeQrPurpose.friend,
+          period: widget.period,
+          nameBytes: utf8.encode(widget.ownerName).length,
+        );
+        if (!mounted) return;
+        final proceed = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder:
+              (context) => BleEstimateDialog(
+                estimate: estimate,
+                friendRegistration: widget.purpose == ExchangeQrPurpose.friend,
+              ),
+        );
+        if (proceed != true) {
+          await rpc.close();
+          if (mounted) {
+            Navigator.of(context, rootNavigator: true).pop();
+            _isProcessingScan = false;
+            await safeStartCamera();
+          }
+          return;
+        }
+        if (!mounted) return;
+        await _client.connectTransport(rpc, () => rpc.close());
+      }
       final Object result;
       if (widget.purpose == ExchangeQrPurpose.friend) {
         phase = 'nickname_schedule_exchange';
@@ -145,8 +214,8 @@ class _ScannerPageState extends State<ScannerPage> {
       }
     } on grpc.GrpcError catch (e) {
       await _logFriendRegistration('failure', reason: '${phase}_failed');
-      var text = 'gRPC接続に失敗しました：\n$e';
-      if (e.code == grpc.StatusCode.unavailable) {
+      var text = '${bluetoothQr == null ? 'gRPC' : 'Bluetooth'}交換に失敗しました：\n$e';
+      if (bluetoothQr == null && e.code == grpc.StatusCode.unavailable) {
         text = 'IPアドレスとポート番号を確認してください：\n$e';
       } else if (e.code == grpc.StatusCode.unauthenticated) {
         text = '確認コードが正しくありません';
@@ -159,14 +228,25 @@ class _ScannerPageState extends State<ScannerPage> {
       }
       _isProcessingScan = false;
       await safeStartCamera();
-    } catch (e) {
+    } catch (e, stack) {
       await _logFriendRegistration('failure', reason: '${phase}_failed');
+      debugPrint('Exchange failed at ${_progress.stage}: $e');
+      if (e is BleConnectionFailed) {
+        debugPrint('Original BLE error: ${e.cause}');
+      }
+      debugPrintStack(stackTrace: stack);
       if (mounted) {
         Navigator.of(context, rootNavigator: true).pop();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              widget.purpose == ExchangeQrPurpose.friend
+              bluetoothQr != null
+                  ? '段階：${_progress.stage}\n${e is PlatformException
+                      ? 'Bluetooth交換に失敗しました（${e.code}）。QR表示側の待ち受けを確認して再接続してください。'
+                      : e is StateError
+                      ? e.message
+                      : e.toString()}'
+                  : widget.purpose == ExchangeQrPurpose.friend
                   ? '共有に失敗: $e'
                   : '接続に失敗しました: \n$e',
             ),
@@ -176,8 +256,10 @@ class _ScannerPageState extends State<ScannerPage> {
       _isProcessingScan = false;
       await safeStartCamera();
     } finally {
-      isConnecting = false;
       await _client.disconnect();
+      await _bleRpc?.close();
+      _bleRpc = null;
+      isConnecting = false;
     }
   }
 
@@ -212,7 +294,12 @@ class _ScannerPageState extends State<ScannerPage> {
           }
           throw const FormatException('QR purpose mismatch');
         }
-        await _confirmAndConnect(qr.host, qr.port, qr.nonce);
+        await _confirmAndConnect(
+          qr.host,
+          qr.port,
+          qr.nonce,
+          bluetoothQr: qr.transport == ExchangeTransport.bluetooth ? qr : null,
+        );
       } catch (_) {
         _isProcessingScan = false;
         await safeStartCamera();

@@ -13,6 +13,15 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "app.bleExchange")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "sdkVersion") {
+                    result.success(android.os.Build.VERSION.SDK_INT)
+                } else {
+                    result.notImplemented()
+                }
+            }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 if (call.method == "openMap") {

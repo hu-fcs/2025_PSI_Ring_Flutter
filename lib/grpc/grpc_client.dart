@@ -15,11 +15,15 @@ import '../key_management.dart';
 import '../db/friends_dao.dart';
 import '../log/firebase_service.dart';
 import 'grpc_common.dart';
+import '../transport/exchange_rpc.dart';
+import '../transport/exchange_progress.dart';
 
 /// gRPC クライアント（PSI + リング署名）。
 class GrpcClient {
+  final ExchangeProgress? progress;
   ClientChannel? _channel;
-  GrpcServiceClient? _stub;
+  ExchangeRpc? _stub;
+  Future<void> Function()? _closeTransport;
 
   final NativeKeyService _keyService = NativeKeyService();
   final KeyManagementService _kms = KeyManagementService();
@@ -29,7 +33,7 @@ class GrpcClient {
 
   bool get isConnected => _stub != null;
 
-  GrpcClient() {
+  GrpcClient({this.progress}) {
     _ready = _initialize();
   }
 
@@ -45,6 +49,7 @@ class GrpcClient {
 
   /// gRPCサーバに接続し，OOB (Out-of-band) 認証もする
   Future<void> connect(String host, int port, int oobNonce) async {
+    progress?.setStage('gRPC に接続・認証しています');
     await _ensureReady();
 
     if (kDebugMode) {
@@ -59,7 +64,7 @@ class GrpcClient {
       );
       _channel = ClientChannel(host, port: port, options: options);
 
-      _stub = GrpcServiceClient(_channel!);
+      _stub = GrpcExchangeRpc(_channel!);
       /* 証明書が合わない場合はここでは例外は発生しない．
          この後 outOfBandAuth() 呼び出しの時点で
          StatusCode.unavailable の GrpcError
@@ -103,11 +108,24 @@ class GrpcClient {
   }
 
   Future<void> disconnect() async {
+    final close = _closeTransport;
+    _closeTransport = null;
+    _stub = null;
+    await close?.call();
     try {
       await _channel?.shutdown();
     } catch (_) {}
     _channel = null;
     _stub = null;
+  }
+
+  Future<void> connectTransport(
+    ExchangeRpc rpc,
+    Future<void> Function() close,
+  ) async {
+    await disconnect();
+    _stub = rpc;
+    _closeTransport = close;
   }
 
   // ----- PSI + Ring signature -----
@@ -123,6 +141,7 @@ class GrpcClient {
 
     try {
       // 1) 鍵読み込み（生成鍵 + 収集鍵）
+      progress?.setStage('PSI に使う鍵を読み込んでいます');
       final dbSw = Stopwatch()..start();
       final generated = await _kms.getAllGeneratedPublicKeys();
       final collected = await _kms.getAllCollectedPublicKeys();
@@ -160,10 +179,12 @@ class GrpcClient {
       final psiSw = Stopwatch()..start();
 
       // bQ 計算
+      progress?.setStage('PSI 用の集合を暗号化しています');
       final mySecret = _keyService.generateRandomSecret();
       final myEncKeys = _keyService.encryptSet(myKeys, mySecret);
 
       // サーバと暗号化集合を交換
+      progress?.setStage(exchangeOperationLabel(1));
       final resp = await stub.exchangeKeys(
         KeyExchangeReq()..encKeys.addAll(myEncKeys),
       );
@@ -177,11 +198,13 @@ class GrpcClient {
       final sbKeyCount = serverEncKeys.length;
 
       // abP 計算
+      progress?.setStage('受信した集合を再暗号化・照合しています');
       final abP = _keyService.encryptSet(serverEncKeys, mySecret);
 
       // 共通集合（クライアント側復元）
       final clientCommon = _keyService.intersect(myKeys, abQ, abP);
 
+      progress?.setStage(exchangeOperationLabel(2));
       await stub.finalizePsi(
         ClientFinalReq()..clientReencServerKeys.addAll(abP),
       );
@@ -250,10 +273,11 @@ class GrpcClient {
   // ----- Ring signature phase -----
 
   Future<(bool, int, int, int)> _runRingSignaturePhase({
-    required GrpcServiceClient stub,
+    required ExchangeRpc stub,
     required List<Uint8List> intersection,
   }) async {
     final buildSw = Stopwatch()..start();
+    progress?.setStage('リング署名に使う鍵を選んでいます');
 
     final signerKey = await _kms.selectSignerKeyFromIntersection(intersection);
     if (signerKey == null) {
@@ -267,11 +291,6 @@ class GrpcClient {
       return (false, 0, buildSw.elapsedMilliseconds, 0);
     }
 
-    final challengeC = _keyService.generateRandomSecret();
-    final challengeFuture = stub.exchangeChallenges(
-      ClientChallenge()..challengeC = challengeC,
-    );
-
     // 同一時刻スロット内の鍵に限定してリングを構成する
     final filteredRing = await _kms.filterKeysBySameSlot(
       intersection,
@@ -283,6 +302,10 @@ class GrpcClient {
       return (false, filteredRing.length, buildSw.elapsedMilliseconds, 0);
     }
 
+    // Start the remote phase only after local prerequisites are satisfied.
+    // This also keeps an early return from abandoning an in-flight BLE call.
+    final challengeC = _keyService.generateRandomSecret();
+
     filteredRing.sort(GrpcCommon.comparePubKey);
 
     buildSw.stop();
@@ -290,12 +313,16 @@ class GrpcClient {
 
     final sigSw = Stopwatch()..start();
 
-    final resp = await challengeFuture;
+    progress?.setStage(exchangeOperationLabel(3));
+    final resp = await stub.exchangeChallenges(
+      ClientChallenge()..challengeC = challengeC,
+    );
     final challengeS = Uint8List.fromList(resp.challengeS);
 
     final msgForServer = GrpcCommon.bytesToHex(challengeS);
     final msgForClient = GrpcCommon.bytesToHex(challengeC);
 
+    progress?.setStage('リング署名を生成しています');
     final sigForServer = _createRingSignature(
       msgForServer,
       signerKey.privateKey,
@@ -311,11 +338,13 @@ class GrpcClient {
       );
     }
 
+    progress?.setStage(exchangeOperationLabel(4));
     final sigResp = await stub.exchangeRingSignatures(
       RingSignatureReq()..signatureForServer = sigForServer,
     );
 
     final sigFromServer = Uint8List.fromList(sigResp.signatureForClient);
+    progress?.setStage('相手のリング署名を検証しています');
     final ok = _verifyRingSignature(msgForClient, sigFromServer, filteredRing);
 
     sigSw.stop();
@@ -418,6 +447,7 @@ class GrpcClient {
       throw StateError('[GRPC CLIENT] exchangeNicknameSchedule not connected');
 
     // 1. 期間分の将来ニックネームを生成
+    progress?.setStage('共有する仮名を生成しています');
     final (nicknameList, firstSlotStart) = await KeyManagementService()
         .generateFutureNicknameList(
           firstSlotStartIn: DateTime.now(),
@@ -430,6 +460,7 @@ class GrpcClient {
         '[GRPC CLIENT] exchangeNicknameSchedule: client_name $ownerName, ${nicknameList.length} slots, period.inDays=${period.inDays} slot.inMS=${slot.inMilliseconds}',
       );
     }
+    progress?.setStage(exchangeOperationLabel(5));
     final response = await stub.exchangeNicknameSchedule(
       NicknameScheduleReqResp()
         ..ownerName = ownerName
@@ -466,6 +497,7 @@ class GrpcClient {
             .toList(); // PbList<List<int>> を List<Uint8List> に
 
     // 3. サーバ（相手）の名前を friends テーブルに登録
+    progress?.setStage('受信した友達情報を保存しています');
     final friendsDao = FriendsDao.instance;
     final remoteFriendId = await friendsDao.insertFriend(
       label: remoteOwnerName,
@@ -491,6 +523,7 @@ class GrpcClient {
       );
     }
     // final response2 =
+    progress?.setStage(exchangeOperationLabel(6));
     await stub.exchangeNicknameScheduleAck(
       NicknameScheduleAckReq()
         ..ownerName = ownerName

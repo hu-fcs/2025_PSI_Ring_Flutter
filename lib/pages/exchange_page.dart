@@ -19,6 +19,8 @@ import '../db/database_helper.dart';
 import '../grpc/grpc_common.dart';
 import '../grpc/grpc_server.dart';
 import '../grpc/exchange_qr.dart';
+import '../transport/ble_exchange.dart';
+import '../widgets/exchange_progress_view.dart';
 import 'scanner_page.dart';
 import 'debug_page.dart';
 import '../friend.dart';
@@ -54,7 +56,9 @@ class _ExchangePageState extends State<ExchangePage> {
   bool get _bleRunning => _ble.isRunning;
 
   GrpcServer? _grpcServer;
-  bool get _grpcRunning => _grpcServer?.isRunning == true;
+  BleExchangeServer? _bleExchangeServer;
+  bool _startingExchange = false;
+  bool get _grpcRunning => _startingExchange || _grpcServer?.isRunning == true || _bleExchangeServer?.isRunning == true;
   String? _serverIp;
   int _serverPort = 50051;
   int _serverOobCode = 0;
@@ -172,6 +176,7 @@ class _ExchangePageState extends State<ExchangePage> {
 
   @override
   void dispose() {
+    _bleExchangeServer?.stop();
     _grpcServer?.removeListener(_onGrpcServerStateChanged);
     _grpcServer?.stop();
     _nearbyGcTimer?.cancel();
@@ -236,6 +241,7 @@ class _ExchangePageState extends State<ExchangePage> {
   }
 
   Future<void> _toggleBleExchange() async {
+    if (_bleExchangeServer != null || _startingExchange) return;
     if (! await _ensureBlePermissions() || ! await _ensureBluetoothEnabled()) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -268,9 +274,93 @@ class _ExchangePageState extends State<ExchangePage> {
   }
 
   Future<void> _showQr([ExchangeQrPurpose purpose = ExchangeQrPurpose.psi]) async {
+    if (_grpcRunning) return;
+    setState(() => _startingExchange = true);
+    try {
+      final transport = await showDialog<ExchangeTransport>(
+        context: context,
+        builder: (context) => SimpleDialog(
+          title: const Text('通信方法を選択'),
+          children: [
+            SimpleDialogOption(onPressed: () => Navigator.pop(context, ExchangeTransport.grpc), child: const Text('gRPC（Wi-Fi）')),
+            if (Platform.isAndroid)
+              SimpleDialogOption(onPressed: () => Navigator.pop(context, ExchangeTransport.bluetooth), child: const Text('Bluetooth')),
+          ],
+        ),
+      );
+      if (!mounted || transport == null) return;
+      if (transport == ExchangeTransport.grpc) {
+        await _showGrpcQr(purpose);
+      } else {
+        await _showBluetoothQr(purpose);
+      }
+    } catch (error) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('待ち受けを開始できませんでした：$error')));
+    } finally {
+      if (mounted) setState(() => _startingExchange = false);
+    }
+  }
+
+  Future<void> _showBluetoothQr(ExchangeQrPurpose purpose) async {
     if (purpose == ExchangeQrPurpose.psi && !await _requireKeyWarning()) return;
     if (purpose == ExchangeQrPurpose.friend && !await _prepareFriendQr()) return;
-    if (_grpcRunning) {
+    if (!mounted) return;
+    final qr = ExchangeQr.newBluetooth(purpose);
+    final server = BleExchangeServer(qr);
+    _bleExchangeServer = server;
+    DialogRoute<void>? route;
+    void onStateChanged() {
+      if (!mounted || server.isRunning) return;
+      final activeRoute = route;
+      if (activeRoute != null && activeRoute.isActive) {
+        activeRoute.navigator?.removeRoute(activeRoute);
+      }
+      if (server.reason != null) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(server.reason!)));
+    }
+    server.addListener(onStateChanged);
+    try {
+      await server.start();
+      if (!mounted) return;
+      server.service.onPsiFinished.listen((psi) {
+        if (mounted && server.isRunning && !psi.isFamiliar) _showUnifiedPsiDialog(psi, isServerSide: true);
+      });
+      server.service.onRingAuthenticated.listen((psi) {
+        if (mounted && server.isRunning) _showUnifiedPsiDialog(psi, isServerSide: true);
+      });
+      route = DialogRoute<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => AnimatedBuilder(
+          animation: server,
+          builder: (_, _) => AlertDialog(
+            title: Text(purpose == ExchangeQrPurpose.friend ? '友達登録のQRコード' : '顔見知り確認のQRコード'),
+            content: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                if (server.exchanging) ...[
+                  SizedBox(width: 320, child: ExchangeProgressView(progress: server.progress)),
+                ] else ...[
+                  SizedBox(width: 240, height: 240, child: QrImageView(data: qr.encode(), backgroundColor: Colors.white)),
+                  const SizedBox(height: 12),
+                  const Text('Bluetooth・有効期限5分\n通信したい相手に読み取ってもらってください'),
+                ],
+              ]),
+            ),
+            actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('終了'))],
+          ),
+        ),
+      );
+      await Navigator.of(context, rootNavigator: true).push(route);
+    } finally {
+      server.removeListener(onStateChanged);
+      await server.stop();
+      if (identical(_bleExchangeServer, server)) _bleExchangeServer = null;
+    }
+  }
+
+  Future<void> _showGrpcQr(ExchangeQrPurpose purpose) async {
+    if (purpose == ExchangeQrPurpose.psi && !await _requireKeyWarning()) return;
+    if (purpose == ExchangeQrPurpose.friend && !await _prepareFriendQr()) return;
+    if (_grpcServer?.isRunning == true) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('すでにgRPCサーバが起動しています')),
@@ -323,7 +413,12 @@ class _ExchangePageState extends State<ExchangePage> {
         title: Text(purpose == ExchangeQrPurpose.friend
             ? '友達登録のQRコード' : '顔見知り確認のQRコード'),
         content: SingleChildScrollView(
-          child: _qrDisplaySection(),
+          child: ListenableBuilder(
+            listenable: server.progress,
+            builder: (_, _) => server.service.isAuthenticated
+                ? SizedBox(width: 320, child: ExchangeProgressView(progress: server.progress))
+                : _qrDisplaySection(),
+          ),
         ),
         actions: [
           OutlinedButton.icon(
@@ -864,7 +959,7 @@ class _ExchangePageState extends State<ExchangePage> {
       children: [
         _statusBadge(Icons.bluetooth, '近接記録(BLE)', _bleRunning),
         const SizedBox(width: 8),
-        _statusBadge(Icons.cloud_sharp, '顔見知り確認(gRPC)', _grpcRunning),
+        _statusBadge(Icons.cloud_sharp, '情報交換', _grpcRunning),
       ],
     );
   }

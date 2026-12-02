@@ -16,14 +16,21 @@ import '../ffi/native_key_service.dart';
 import '../key_management.dart';
 import '../db/friends_dao.dart';
 import 'grpc_common.dart';
+import '../transport/exchange_progress.dart';
 import 'package:shared_preferences/shared_preferences.dart'; //import Shared Preferences
 
 /// gRPC サーバ実装（PSI + リング署名）。
 class GrpcServiceImpl extends GrpcServiceBase {
+  final ExchangeProgress? progress;
+  final bool shutdownOnCompletion;
+  bool get isAuthenticated => _oobDone;
+  int get exchangeKeyCount => _myKeys.length;
+  int get nicknameSlotMs => _kms.slot.inMilliseconds;
   final NativeKeyService _keyService = NativeKeyService();
   final KeyManagementService _kms = KeyManagementService();
 
   late final Future<void> _ready;
+  Future<void> get ready => _ready;
 
   // OOB (out-of-band) クライアント認証ためのナンス
   late final int _oobNonce;
@@ -61,7 +68,7 @@ class GrpcServiceImpl extends GrpcServiceBase {
   final void Function({String reason}) onShutdownRequested;
   late final StreamSubscription _keyUpdateSubscription;
 
-  GrpcServiceImpl({required this.onShutdownRequested}) {
+  GrpcServiceImpl({required this.onShutdownRequested, this.progress, this.shutdownOnCompletion = true}) {
     _ready = _initialize();
 
     // 鍵更新を検知したら PSI 用の鍵セットを再構築する
@@ -108,17 +115,25 @@ class GrpcServiceImpl extends GrpcServiceBase {
 
   Future<void> _ensureReady() async => _ready;
 
+  /// Only a dedicated BLE service instance may use this entry point, after
+  /// its QR-authenticated encrypted channel has completed mutual confirmation.
+  Future<void> authorizeBleSession() async {
+    await _ready;
+    _oobDone = true;
+  }
+
   // ----- PSI: exchangeKeys -----
 
   @override
   Future<KeyExchangeResp> exchangeKeys(
-      ServiceCall call,
+      ServiceCall? call,
       KeyExchangeReq request,
       ) async {
     if (! _oobDone) throw GrpcError.failedPrecondition('確認コード未送信');
     await _ensureReady();
 
     // クライアント側集合サイズ（|S_A|）
+    progress?.setStage('受信した PSI 集合を再暗号化しています');
     _lastSaKeyCount = request.encKeys.length;
 
     final bQ = request.encKeys.map(Uint8List.fromList).toList();
@@ -133,13 +148,14 @@ class GrpcServiceImpl extends GrpcServiceBase {
 
   @override
   Future<PsiDone> finalizePsi(
-      ServiceCall call,
+      ServiceCall? call,
       ClientFinalReq req,
       ) async {
     if (! _oobDone) throw GrpcError.failedPrecondition('確認コード未送信');
     await _ensureReady();
 
     final clientAbP = req.clientReencServerKeys.map(Uint8List.fromList).toList();
+    progress?.setStage('PSI の共通集合を計算しています');
 
     final intersection = _computeIntersection(clientAbP);
     _lastIntersection = intersection;
@@ -183,7 +199,7 @@ class GrpcServiceImpl extends GrpcServiceBase {
 
   @override
   Future<ServerChallenge> exchangeChallenges(
-      ServiceCall call,
+      ServiceCall? call,
       ClientChallenge req,
       ) async {
     if (! _oobDone) throw GrpcError.failedPrecondition('確認コード未送信');
@@ -193,9 +209,13 @@ class GrpcServiceImpl extends GrpcServiceBase {
     }
 
     _lastChallengeC = Uint8List.fromList(req.challengeC);
+    progress?.setStage('相互認証のチャレンジを交換しています');
     _lastChallengeS = _keyService.generateRandomSecret();
 
     _ringSelectionFuture ??= _computeRingSelectionAsync(_lastIntersection);
+    // The client may end the session before requesting the signature. Observe
+    // background failures now, while retaining the error for that later await.
+    unawaited(_ringSelectionFuture!.then<void>((_) {}, onError: (Object _) {}));
 
     return ServerChallenge()..challengeS = _lastChallengeS!;
   }
@@ -288,13 +308,14 @@ class GrpcServiceImpl extends GrpcServiceBase {
 
   @override
   Future<RingSignatureResp> exchangeRingSignatures(
-      ServiceCall call,
+      ServiceCall? call,
       RingSignatureReq request,
       ) async {
     if (! _oobDone) throw GrpcError.failedPrecondition('確認コード未送信');
     await _ensureReady();
 
     final sigFromClient = Uint8List.fromList(request.signatureForServer);
+    progress?.setStage('リング署名を生成・検証しています');
 
     _serverSignatureFuture ??= _computeServerSignatureAsync();
     final sigForClient = await _serverSignatureFuture!;
@@ -302,9 +323,11 @@ class GrpcServiceImpl extends GrpcServiceBase {
     unawaited(_verifyClientSignatureLater(sigFromClient));
 
     // サーバ終了
-    Future.delayed(const Duration(milliseconds: 100), () {
-      onShutdownRequested(reason: '正常終了');
-    });
+    if (shutdownOnCompletion) {
+      Future.delayed(const Duration(milliseconds: 100), () {
+        onShutdownRequested(reason: '正常終了');
+      });
+    }
 
     return RingSignatureResp()..signatureForClient = sigForClient;
   }
@@ -389,10 +412,11 @@ class GrpcServiceImpl extends GrpcServiceBase {
 
   @override
   Future<NicknameScheduleReqResp> exchangeNicknameSchedule(
-      ServiceCall call, NicknameScheduleReqResp request) async {
+      ServiceCall? call, NicknameScheduleReqResp request) async {
     if (! _oobDone) throw GrpcError.failedPrecondition('確認コード未送信');
 
     // 相手（GRPCサーバ）に表示させたい自分（GRPCクライアント）の名前（ニックネーム）
+    progress?.setStage('友達情報の保存と共有用の仮名生成をしています');
     final ownerName = request.ownerName;   // String
     // 何日先までのニックネームか（日単位）
     final periodDays = request.periodDays; // Int64
@@ -451,7 +475,7 @@ class GrpcServiceImpl extends GrpcServiceBase {
 
   @override
   Future<NicknameScheduleAckResp> exchangeNicknameScheduleAck(
-      ServiceCall call, NicknameScheduleAckReq request) async {
+      ServiceCall? call, NicknameScheduleAckReq request) async {
     if (! _oobDone) throw GrpcError.failedPrecondition('確認コード未送信');
 
     // 相手（GRPCサーバ）に表示させたい自分（GRPCクライアント）の名前（ニックネーム）
@@ -467,7 +491,7 @@ class GrpcServiceImpl extends GrpcServiceBase {
   }
 
   @override
-  Future<Empty> outOfBandAuth(ServiceCall call, OutOfBandAuthReq request) async {
+  Future<Empty> outOfBandAuth(ServiceCall? call, OutOfBandAuthReq request) async {
     final receivedOobNonce = request.oobNonce.toInt();
     if (_oobNonce != receivedOobNonce) {
       // 確認コードを _oobFailedMax 回間違ったらサーバを終了
@@ -483,6 +507,8 @@ class GrpcServiceImpl extends GrpcServiceBase {
       throw GrpcError.unauthenticated('正しい確認コードを入力してください');
     }
     _oobDone = true;
+    progress?.reset();
+    progress?.setStage('認証が完了し、交換要求を待っています');
     return Empty();
   }
 }
@@ -499,6 +525,7 @@ class _RingSelection {
 
 /// gRPC サーバ管理。
 class GrpcServer extends ChangeNotifier {
+  final progress = ExchangeProgress();
   Server? _server;
   Server? get server => _server;
   int? _port;
@@ -516,6 +543,7 @@ class GrpcServer extends ChangeNotifier {
     if (_server != null) return _port!;
 
     service = GrpcServiceImpl(
+      progress: progress,
       onShutdownRequested: ({String? reason}) async {
         _reason = reason;
         await stop();
